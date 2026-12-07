@@ -24,9 +24,9 @@ const CONFIG_FILE = path.join(__dirname, 'config.json');
 
 const DEFAULT_CONFIG = {
     port: 8787,
-    adminUsername: 'shivambroog',
-    adminPassword: 'changeme',
-    masterApiKey: 'ptlc_22222222222222222222222222222222'
+    adminUsername: 'admin',
+    adminPassword: 'CHANGE_THIS_PASSWORD',
+    masterApiKey: 'CHANGE_THIS_TO_A_LONG_RANDOM_SECRET'
 };
 
 if (!fs.existsSync(CONFIG_FILE)) {
