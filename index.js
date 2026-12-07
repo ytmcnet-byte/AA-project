@@ -9,7 +9,6 @@ const WebSocket = require('ws');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { PassThrough } = require('stream');
 const { wrapper } = require('axios-cookiejar-support');
 const { CookieJar } = require('tough-cookie');
 
@@ -97,11 +96,8 @@ const uploadTickets = new Map();
 
 function getRequestProtocol(req) {
     const cfVisitor = req.headers['cf-visitor'];
-    if (typeof cfVisitor === 'string') {
-        try {
-            const parsed = JSON.parse(cfVisitor);
-            if (parsed.scheme === 'https') return 'https';
-        } catch (_) {}
+    if (typeof cfVisitor === 'string' && cfVisitor.includes('"https"')) {
+        return 'https';
     }
 
     const forwarded = req.headers['x-forwarded-proto'];
@@ -245,22 +241,6 @@ function requireAdmin(req, res, next) {
     return res.redirect('/admin/login');
 }
 
-// CORS
-app.use(cors({
-    origin: true,
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: [
-        'Content-Type',
-        'Authorization',
-        'Accept',
-        'X-Requested-With',
-        'X-CSRF-TOKEN',
-        'X-XSRF-TOKEN',
-        'X-Master-API-Key'
-    ]
-}));
-
 // MASTER API AUTHENTICATION HELPERS
 function extractMasterToken(req) {
     const authorization = req.get('authorization') || '';
@@ -286,7 +266,23 @@ function safeTokenCompare(received, expected) {
     return crypto.timingSafeEqual(a, b);
 }
 
-// UPLOAD TICKETS & STREAMING HELPERS
+// CORS
+app.use(cors({
+    origin: true,
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'Accept',
+        'X-Requested-With',
+        'X-CSRF-TOKEN',
+        'X-XSRF-TOKEN',
+        'X-Master-API-Key'
+    ]
+}));
+
+// UPLOAD TICKETS
 function createUploadTicket(panelId, signedUrl) {
     const token = crypto.randomBytes(32).toString('hex');
 
@@ -294,55 +290,61 @@ function createUploadTicket(panelId, signedUrl) {
         type: 'upload',
         panelId,
         signedUrl,
-        expires: Date.now() + 15 * 60 * 1000
+        expires: Date.now() + 10 * 60 * 1000
     });
 
     return token;
 }
 
-function pipeStreamToWings(req, res, panel, targetUrlString) {
+// HELPER: STREAM UPLOAD DIRECTLY TO WINGS
+function streamToWings(req, res, panel, signedUrl, queryParams = {}) {
     let upstreamUrl;
 
     try {
-        upstreamUrl = new URL(targetUrlString);
+        upstreamUrl = new URL(signedUrl);
         if (!['http:', 'https:'].includes(upstreamUrl.protocol)) {
             throw new Error('Invalid protocol');
         }
+        // Preserve directory or extra query params sent by Pelican / Client
+        for (const [key, val] of Object.entries(queryParams)) {
+            if (val !== undefined && val !== null) {
+                upstreamUrl.searchParams.set(key, String(val));
+            }
+        }
     } catch (err) {
-        console.error('[TRACE UPLOAD] Invalid Wings URL:', targetUrlString);
+        console.error('[UPLOAD URL PARSE]', err.message);
         return res.status(502).json({ error: 'Invalid signed upload URL' });
     }
 
-    // Preserve ?directory= or other query params sent by browser/panel
-    for (const [key, val] of Object.entries(req.query || {})) {
-        if (!upstreamUrl.searchParams.has(key)) {
-            upstreamUrl.searchParams.set(key, String(val));
-        }
+    const transport = upstreamUrl.protocol === 'https:' ? https : http;
+    const headers = {
+        host: upstreamUrl.host,
+        origin: new URL(panel.url).origin
+    };
+
+    if (req.headers['content-type']) {
+        headers['content-type'] = req.headers['content-type'];
+    }
+    if (req.headers['content-length']) {
+        headers['content-length'] = req.headers['content-length'];
+    }
+    if (req.headers['transfer-encoding']) {
+        headers['transfer-encoding'] = req.headers['transfer-encoding'];
     }
 
-    console.log(`[TRACE UPLOAD] Streaming ${req.method} -> ${upstreamUrl.origin}${upstreamUrl.pathname}`);
-
-    const transport = upstreamUrl.protocol === 'https:' ? https : http;
-    const headers = {};
-
-    if (req.headers['content-type']) headers['content-type'] = req.headers['content-type'];
-    if (req.headers['content-length']) headers['content-length'] = req.headers['content-length'];
-    if (req.headers['transfer-encoding']) headers['transfer-encoding'] = req.headers['transfer-encoding'];
-    headers['accept'] = req.headers['accept'] || 'application/json';
-    headers['host'] = upstreamUrl.host;
-    headers['origin'] = new URL(panel.url).origin;
+    console.log(`[UPLOAD STREAM] -> ${upstreamUrl.origin}${upstreamUrl.pathname}${upstreamUrl.search}`);
 
     const upstreamReq = transport.request(upstreamUrl, {
         method: 'POST',
         headers,
         timeout: 0
     }, upstreamRes => {
-        console.log(`[TRACE UPLOAD] Wings responded HTTP ${upstreamRes.statusCode}`);
         if (res.destroyed) {
             upstreamRes.destroy();
             return;
         }
 
+        console.log(`[UPLOAD RESPONSE] Wings returned HTTP ${upstreamRes.statusCode}`);
         res.statusCode = upstreamRes.statusCode || 502;
         res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
         res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -359,7 +361,7 @@ function pipeStreamToWings(req, res, panel, targetUrlString) {
         }
 
         upstreamRes.on('error', err => {
-            console.error('[TRACE UPLOAD RESPONSE]', err.message);
+            console.error('[UPLOAD RESPONSE ERR]', err.message);
             if (!res.destroyed) res.destroy(err);
         });
 
@@ -367,7 +369,7 @@ function pipeStreamToWings(req, res, panel, targetUrlString) {
     });
 
     upstreamReq.on('error', err => {
-        console.error('[TRACE UPLOAD UPSTREAM]', err.message);
+        console.error('[UPLOAD UPSTREAM ERR]', err.message);
         if (!res.headersSent && !res.destroyed) {
             res.status(502).json({
                 error: 'Could not reach Wings',
@@ -379,34 +381,25 @@ function pipeStreamToWings(req, res, panel, targetUrlString) {
     });
 
     req.on('aborted', () => {
-        console.warn('[TRACE UPLOAD] Client aborted upload');
         upstreamReq.destroy(new Error('Client aborted upload'));
     });
 
     req.on('error', err => {
-        console.error('[TRACE UPLOAD REQUEST]', err.message);
+        console.error('[UPLOAD REQUEST ERR]', err.message);
         upstreamReq.destroy(err);
     });
 
     res.on('close', () => {
         if (!res.writableEnded) {
-            upstreamReq.destroy(new Error('Client connection closed early'));
+            upstreamReq.destroy(new Error('Client connection closed'));
         }
     });
 
     req.pipe(upstreamReq);
 }
 
-// 1. DIRECT PROXY TICKET UPLOAD (BEFORE BODY PARSERS)
-app.options('/api/client/upload-proxy/:ticket', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-Requested-With');
-    res.sendStatus(204);
-});
-
+// 1. BROWSER TICKET UPLOAD PROXY (Before body parsers!)
 app.post('/api/client/upload-proxy/:ticket', (req, res) => {
-    console.log(`[TRACE TICKET] Received upload on ticket ${req.params.ticket.slice(0, 8)}...`);
     const ticket = uploadTickets.get(req.params.ticket);
 
     if (
@@ -414,7 +407,6 @@ app.post('/api/client/upload-proxy/:ticket', (req, res) => {
         ticket.type !== 'upload' ||
         ticket.expires < Date.now()
     ) {
-        console.warn('[TRACE TICKET] Ticket expired or not found');
         uploadTickets.delete(req.params.ticket);
         return res.status(410).json({
             error: 'Upload ticket expired. Request a new upload URL.'
@@ -428,16 +420,14 @@ app.post('/api/client/upload-proxy/:ticket', (req, res) => {
         return res.status(404).json({ error: 'Panel not found' });
     }
 
-    return pipeStreamToWings(req, res, panel, ticket.signedUrl);
+    streamToWings(req, res, panel, ticket.signedUrl, req.query);
 });
 
-// 2. PELICAN DIRECT SERVER-SIDE MULTIPART UPLOAD (BEFORE BODY PARSERS - NO PAUSE DEADLOCK)
+// 2. PELICAN / SERVER-SIDE MULTIPART UPLOAD ROUTE (Before body parsers!)
+// Pelican sends POST /api/client/servers/{id}/files/upload directly with multipart/form-data
 app.post('/api/client/servers/:server/files/upload', async (req, res) => {
-    console.log(`[TRACE PELICAN] Direct POST /files/upload for server ${req.params.server}`);
-
     const receivedKey = extractMasterToken(req);
     if (!safeTokenCompare(receivedKey, MASTER_API_KEY)) {
-        console.warn('[TRACE PELICAN] 401 Invalid Master API Key');
         return res.status(401).json({
             errors: [{
                 code: 'InvalidCredentialsException',
@@ -449,6 +439,7 @@ app.post('/api/client/servers/:server/files/upload', async (req, res) => {
 
     const fullId = req.params.server;
     const separator = fullId.indexOf('_');
+
     if (separator < 1) {
         return res.status(404).json({
             errors: [{ status: '404', detail: 'Invalid server prefix' }]
@@ -465,75 +456,56 @@ app.post('/api/client/servers/:server/files/upload', async (req, res) => {
         });
     }
 
-    // Buffer incoming stream safely via PassThrough so zero chunks are lost while fetching signed URL
-    const pass = new PassThrough();
-    req.pipe(pass);
+    console.log(`[PELICAN UPLOAD] Starting upload for ${fullId} (query: ${JSON.stringify(req.query)})`);
+
+    // Pause incoming file stream while we fetch the signed Wings URL from Pterodactyl
+    req.pause();
 
     try {
         let { client } = await getAuthenticatedClient(panel);
         const upstreamPath = `/api/client/servers/${encodeURIComponent(realId)}/files/upload`;
 
-        console.log(`[TRACE PELICAN] Fetching signed Wings URL from ${panel.url}${upstreamPath}`);
-        let urlResponse = await client.get(upstreamPath, { params: req.query });
+        let response = await client.get(upstreamPath, { params: req.query });
 
         if (
-            [401, 419].includes(urlResponse.status) &&
+            [401, 419].includes(response.status) &&
             panel.authType === 'credentials'
         ) {
             ({ client } = await getAuthenticatedClient(panel, true));
-            urlResponse = await client.get(upstreamPath, { params: req.query });
+            response = await client.get(upstreamPath, { params: req.query });
         }
 
-        const signedUrl =
-            urlResponse.data &&
-            urlResponse.data.attributes &&
-            urlResponse.data.attributes.url;
-
-        if (urlResponse.status !== 200 || !signedUrl) {
-            console.error(`[TRACE PELICAN] Failed to get signed URL: HTTP ${urlResponse.status}`);
-            pass.destroy();
-            return res.status(urlResponse.status || 502).json(
-                urlResponse.data || { error: 'Failed to obtain Wings upload URL' }
-            );
+        if (
+            response.status !== 200 ||
+            !response.data ||
+            !response.data.attributes ||
+            typeof response.data.attributes.url !== 'string'
+        ) {
+            console.error('[PELICAN UPLOAD] Failed to get Wings signed URL:', response.status, response.data);
+            req.resume();
+            return res.status(response.status || 502).json(response.data || {
+                errors: [{ status: '502', detail: 'Failed to retrieve Wings upload URL' }]
+            });
         }
 
-        // Pipe buffered PassThrough stream to Wings
-        pass.headers = req.headers;
-        pass.query = req.query;
-        pass.method = req.method;
-        return pipeStreamToWings(pass, res, panel, signedUrl);
+        const signedUrl = response.data.attributes.url;
+        req.resume();
+        streamToWings(req, res, panel, signedUrl, req.query);
     } catch (err) {
-        console.error('[TRACE PELICAN ERROR]', err.message);
-        pass.destroy();
+        console.error('[PELICAN UPLOAD ERR]', err.message);
+        req.resume();
         if (!res.headersSent) {
-            return res.status(502).json({
-                errors: [{ status: '502', detail: 'Failed to proxy upload to Wings' }]
+            res.status(502).json({
+                errors: [{ status: '502', detail: 'Upload proxy error: ' + err.message }]
             });
         }
     }
 });
 
-// Body parsers AFTER upload routes (skip /files/upload so raw streams stay intact)
-app.use((req, res, next) => {
-    if (req.path.includes('/files/upload') || req.path.startsWith('/api/client/upload-proxy/')) {
-        return next();
-    }
-    express.json({ limit: '5mb' })(req, res, next);
-});
-
-app.use((req, res, next) => {
-    if (req.path.includes('/files/upload') || req.path.startsWith('/api/client/upload-proxy/')) {
-        return next();
-    }
-    express.urlencoded({ extended: true, limit: '5mb' })(req, res, next);
-});
-
-app.use((req, res, next) => {
-    if (req.path.includes('/files/upload') || req.path.startsWith('/api/client/upload-proxy/')) {
-        return next();
-    }
-    express.text({ type: 'text/*', limit: '5mb' })(req, res, next);
-});
+// Body parsers AFTER upload routes so binary streams remain completely untouched
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+app.use(express.text({ type: 'text/*', limit: '5mb' }));
 
 // ADMIN PAGES
 app.get('/', (req, res) => res.redirect('/admin'));
@@ -749,7 +721,7 @@ app.post('/admin/api/panels/delete/:id', requireAdmin, (req, res) => {
     res.redirect('/admin');
 });
 
-// API AUTH MIDDLEWARE FOR REMAINING /api/client ROUTES
+// MASTER API AUTHENTICATION MIDDLEWARE
 app.use('/api/client', (req, res, next) => {
     if (req.path.startsWith('/upload-proxy/')) {
         return next();
@@ -762,7 +734,8 @@ app.use('/api/client', (req, res, next) => {
             path: req.originalUrl,
             method: req.method,
             authorizationHeaderPresent: Boolean(req.get('authorization')),
-            customHeaderPresent: Boolean(req.get('x-master-api-key'))
+            customHeaderPresent: Boolean(req.get('x-master-api-key')),
+            configuredKeyLoaded: Boolean(MASTER_API_KEY)
         });
 
         return res.status(401).json({
@@ -840,10 +813,8 @@ app.get('/api/client', async (req, res) => {
     res.json(payload);
 });
 
-// GET SIGNED UPLOAD URL ROUTE (GET /api/client/servers/:server/files/upload)
+// GET FILE UPLOAD URL ROUTE (Pterodactyl & Pelican GET check)
 app.get('/api/client/servers/:server/files/upload', async (req, res) => {
-    console.log(`[TRACE GET-UPLOAD] Requested signed upload URL for server ${req.params.server}`);
-
     const fullId = req.params.server;
     const separator = fullId.indexOf('_');
 
@@ -888,16 +859,13 @@ app.get('/api/client/servers/:server/files/upload', async (req, res) => {
                 response.data.attributes.url
             );
 
-            const proxyUrl = `${getRequestProtocol(req)}://${req.headers.host}/api/client/upload-proxy/${ticket}`;
-            console.log(`[TRACE GET-UPLOAD] Issued proxy ticket URL: ${proxyUrl}`);
-            response.data.attributes.url = proxyUrl;
-        } else {
-            console.warn(`[TRACE GET-UPLOAD] Upstream returned HTTP ${response.status}`);
+            response.data.attributes.url =
+                `${getRequestProtocol(req)}://${req.headers.host}/api/client/upload-proxy/${ticket}`;
         }
 
         return res.status(response.status).json(response.data);
     } catch (err) {
-        console.error(`[TRACE GET-UPLOAD ERROR]`, err.message);
+        console.error(`[UPLOAD URL ${panel.name}]`, err.message);
         return res.status(502).json({
             errors: [{ status: '502', detail: 'Failed to fetch upload URL' }]
         });
@@ -1151,5 +1119,4 @@ setInterval(() => {
 // START
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`Multi-Panel Aggregator running on port ${PORT}`);
-});
 });
